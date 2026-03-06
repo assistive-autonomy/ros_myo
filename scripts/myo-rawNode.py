@@ -275,13 +275,14 @@ class MyoRaw(object):
         else:
             name = self.read_attr(0x03)
             rospy.loginfo('device name:%s' % name.payload)
-            self.myo_name = name.payload.split(' ', 2)[0] # Get Colour Name
-            self.myo_name = self.myo_name.strip('\t\00\03\07')
+            # self.myo_name = name.payload.split(' ', 2)[0] # Get Colour Name
+            # self.myo_name = self.myo_name.strip('\t\00\03\07')
+            self.myo_name = name.payload
 
-            if (self.myo_name == self.top_myo):
+            if (self.top_myo in self.myo_name):
                 self.top_low = True
                 self.myo_ns = '/top_myo/'
-            elif (self.myo_name == self.low_myo):
+            elif (self.low_myo in self.myo_name):
                 self.top_low = False
                 self.myo_ns = '/low_myo/'
             else:
@@ -323,11 +324,11 @@ class MyoRaw(object):
                 typ, val, xdir, _, _, _ = unpack('6B', pay)
 
                 if typ == 1: # on arm
-                    self.on_arm(Arm(val), XDirection(xdir))
+                    self.on_arm(Arm(str(val)), XDirection(str(xdir)))
                 elif typ == 2: # removed from arm
                     self.on_arm(Arm.UNKNOWN, XDirection.UNKNOWN)
                 elif typ == 3: # pose
-                    self.on_pose(Pose(val))
+                    self.on_pose(Pose(str(val)))
             else:
                 rospy.logwarn('data with unknown attr: %02X %s' % (attr, p))
 
