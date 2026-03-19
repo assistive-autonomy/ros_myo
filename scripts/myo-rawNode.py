@@ -86,6 +86,25 @@ class BT(object):
                 if ret.typ == 0x80:
                     self.handle_event(ret)
                 return ret
+    ## NEW
+    def reset_port(self):
+        try:
+            if self.ser and hasattr(self.ser, 'is_open') and self.ser.is_open:
+                self.ser.close()
+        except Exception:
+            pass
+        time.sleep(1.0) # OS settle time
+        try:
+            if hasattr(self.ser, 'port'):
+                self.ser.open()
+                self.ser.flushInput()
+                self.ser.flushOutput()
+            else:
+                self.ser = serial.Serial(port=self.tty, baudrate=9600, dsrdtr=1)
+            return True
+        except (serial.SerialException, OSError, AttributeError):
+            return False
+    ##
 
     def recv_packets(self, timeout=.5):
         res = []
@@ -197,6 +216,10 @@ class MyoRaw(object):
         self.pose_handlers = []
         self.vibration_requested = None
         self.myo_name = ""
+        ## Connection State NEW
+        self.state = "DISCONNECTED"
+        self.last_packet_time = time.time()
+        self.pairing_retry_time = 0.0
 
     # def detect_tty(self):
         # for p in comports():
@@ -205,12 +228,58 @@ class MyoRaw(object):
         #         rospy.logdebug('using device:', p[0])
         #         return p[0]
         # return '/dev/ttyACM1'
+    def _connection_heartbeat(self, timeout, init):
 
-    def run(self, timeout=None):
-        self.bt.recv_packet(timeout)
-        if self.vibration_requested:
-            self.vibrate(self.vibration_requested)
-            self.vibration_requested = None
+        if self.state == "CONNECTED":
+            # RUN
+            if not init:
+                self._run()
+
+        elif self.state == "DISCONNECTED":
+            if self.bt.reset_port():
+                self.state = "CONNECTING"
+            else:
+                rospy.logwarn_throttle(10, "Bluetooth adapter not found. Retrying...")
+                rospy.sleep(1.0)
+
+        elif self.state == "CONNECTING":
+            if time.time() > self.pairing_retry_time:
+                rospy.loginfo("Attempting to pair with Myo...")
+                if self.safe_connect():
+                    self.set_sleep_mode(1)
+                    self.state = "CONNECTED"
+                    self.last_packet_time = time.time()
+                else:
+                    self.pairing_retry_time = time.time() + 2.0
+
+    def run_post(self, timeout=None):
+        self._connection_heartbeat(timeout, False)
+    
+    def run_pre(self, timeout=None):
+        self._connection_heartbeat(timeout, True)
+        
+    def _run(self, timeout=None):
+        try:
+            self.bt.recv_packet(timeout)
+            if self.vibration_requested:
+                self.vibrate(self.vibration_requested)
+                self.vibration_requested = None
+
+            if time.time() - self.last_packet_time > 2.0:
+                rospy.logwarn("Connection lost (heartbeat timeout). Reconnecting...")
+                self.state = "DISCONNECTED"
+        except (serial.SerialException, OSError):
+            rospy.logerr("Serial error detected. Reconnecting...")
+            self.state = "DISCONNECTED"
+        
+
+    def safe_connect(self):
+        try:
+            self.connect()
+            return True
+        except Exception as e:
+            rospy.logwarn("Connect failed: %s" % str(e))
+            return False
 
     def connect(self):
         ## stop everything from before
@@ -220,13 +289,11 @@ class MyoRaw(object):
         self.bt.disconnect(2)
 
         ## start scanning
-        rospy.logdebug('scanning...')
+        rospy.loginfo('scanning...')
         self.bt.discover()
         while True:
-            p = self.bt.recv_packet()
-            # rospy.logdebug('scan response:', p)
-
-            if p.payload.endswith(b'\x06\x42\x48\x12\x4A\x7F\x2C\x48\x47\xB9\xDE\x04\xA9\x01\x00\x06\xD5'):
+            p = self.bt.recv_packet(timeout=0.5)
+            if p and p.payload.endswith(b'\x06\x42\x48\x12\x4A\x7F\x2C\x48\x47\xB9\xDE\x04\xA9\x01\x00\x06\xD5'):
                 addr = list(multiord(p.payload[2:8]))
                 break
         self.bt.end_scan()
@@ -324,11 +391,11 @@ class MyoRaw(object):
                 typ, val, xdir, _, _, _ = unpack('6B', pay)
 
                 if typ == 1: # on arm
-                    self.on_arm(Arm(str(val)), XDirection(str(xdir)))
+                    self.on_arm(Arm(val), XDirection(xdir))
                 elif typ == 2: # removed from arm
                     self.on_arm(Arm.UNKNOWN, XDirection.UNKNOWN)
                 elif typ == 3: # pose
-                    self.on_pose(Pose(str(val)))
+                    self.on_pose(Pose(val))
             else:
                 rospy.logwarn('data with unknown attr: %02X %s' % (attr, p))
 
@@ -388,41 +455,39 @@ class MyoRaw(object):
 
 
     def on_emg(self, emg, moving):
+        self.last_packet_time = time.time()
         for h in self.emg_handlers:
             h(emg, moving)
 
     def on_imu(self, quat, acc, gyro):
+        self.last_packet_time = time.time()
         for h in self.imu_handlers:
             h(quat, acc, gyro)
 
     def on_pose(self, p):
+        self.last_packet_time = time.time()
         for h in self.pose_handlers:
             h(p)
 
     def on_arm(self, arm, xdir):
+        self.last_packet_time = time.time()
         for h in self.arm_handlers:
             h(arm, xdir)
 
 if __name__ == '__main__':
     rospy.init_node('raw', log_level=rospy.INFO)
-    # Start by initializing the Myo and attempting to connect.
-    # If no Myo is found, we attempt to reconnect every 0.5 seconds
-    connected = 0;
     rospy.logdebug("Initializing...")
-    while(connected == 0):
-        try:
-            m = MyoRaw()
-            connected = 1;
-        except (ValueError, KeyboardInterrupt) as e:
-            rospy.logwarn("Myo Armband not found. Attempting to connect...")
-            rospy.sleep(0.5)
-            pass
+    try:
+        m = MyoRaw()
+        while (m.state != 'CONNECTED'):
+            
+            m.run_pre(1)
+            rospy.sleep(0.2)
 
-    m.connect()
-    m.set_sleep_mode(1)
-
-    rospy.loginfo("Connecting to %s using %s as %s", m.myo_name, m.myo_port, m.myo_ns)
-
+    except Exception as e:
+        rospy.logerr("Failed to initialize MyoRaw: %s" % str(e))
+        sys.exit(1)
+    
     # Define Publishers
     imuPub = rospy.Publisher(m.myo_ns + 'imu', Imu, queue_size=10)
     emgPub = rospy.Publisher(m.myo_ns + 'emg', EmgArray, queue_size=10)
@@ -487,7 +552,7 @@ if __name__ == '__main__':
 
     try:
         while not rospy.is_shutdown():
-            m.run(1)
+            m.run_post(1)
 
     except (rospy.ROSInterruptException, serial.serialutil.SerialException) as e:
         pass
