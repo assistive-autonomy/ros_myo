@@ -290,12 +290,13 @@ class MyoRaw(object):
 
         ## start scanning
         rospy.loginfo('scanning...')
-        self.bt.discover()
         while True:
+            self.bt.discover()
             p = self.bt.recv_packet(timeout=0.5)
             if p and p.payload.endswith(b'\x06\x42\x48\x12\x4A\x7F\x2C\x48\x47\xB9\xDE\x04\xA9\x01\x00\x06\xD5'):
                 addr = list(multiord(p.payload[2:8]))
                 break
+            time.sleep(0.2)
         self.bt.end_scan()
 
         ## connect and wait for status event
